@@ -1,6 +1,7 @@
 #include "Display_EPD_W21.h"
 
 #include "Display_EPD_W21_spi.h"
+#include "MeasurementSleep.h"
 
 static constexpr uint32_t EPD_BUSY_ACTIVE_TIMEOUT_MS = 1000;
 static constexpr uint32_t EPD_BUSY_READY_TIMEOUT_MS = 60000;
@@ -24,7 +25,7 @@ bool EPD_waitReady(const char *phase, uint32_t timeoutMs) {
   return true;
 }
 
-static bool EPD_waitBusyCycle(const char *phase) {
+static bool EPD_waitBusyCycle(const char *phase, bool lightSleep = false) {
   const uint32_t start = millis();
   Serial.printf("[EPD] BUSY cycle wait begin: %s, pin=%d, active_timeout=%lu ms, ready_timeout=%lu ms\n",
                 phase, digitalRead(EPD_BUSY_PIN), (unsigned long)EPD_BUSY_ACTIVE_TIMEOUT_MS,
@@ -42,7 +43,14 @@ static bool EPD_waitBusyCycle(const char *phase) {
     }
   }
 
-  return EPD_waitReady(phase, EPD_BUSY_READY_TIMEOUT_MS);
+  if (!lightSleep) return EPD_waitReady(phase, EPD_BUSY_READY_TIMEOUT_MS);
+  const uint32_t busyStart = millis();
+  Serial.flush();
+  const bool slept = sleepUntilReady(EPD_BUSY_READY_TIMEOUT_MS, EPD_BUSY_PIN);
+  const uint32_t elapsed = millis() - busyStart;
+  Serial.printf("[EPD] light sleep=%u, elapsed=%lu ms\n", slept, (unsigned long)elapsed);
+  if (elapsed >= EPD_BUSY_READY_TIMEOUT_MS) return digitalRead(EPD_BUSY_PIN) == HIGH;
+  return EPD_waitReady(phase, EPD_BUSY_READY_TIMEOUT_MS - elapsed);
 }
 
 bool EPD_init(void) {
@@ -143,13 +151,13 @@ void EPD_sleep(void) {
   Serial.flush();
 }
 
-bool EPD_refresh(void) {
+bool EPD_refresh(bool lightSleep) {
   const uint32_t start = millis();
   Serial.println("[EPD] refresh command begin");
   Serial.flush();
   EPD_W21_WriteCMD(0x12);
   EPD_W21_WriteDATA(0x00);
-  if (!EPD_waitBusyCycle("display refresh")) {
+  if (!EPD_waitBusyCycle("display refresh", lightSleep)) {
     Serial.println("[EPD] refresh failed: BUSY cycle failed during display refresh");
     Serial.flush();
     return false;
@@ -159,7 +167,7 @@ bool EPD_refresh(void) {
   return true;
 }
 
-bool EPD_displayNative(const uint8_t *frame) {
+bool EPD_displayNative(const uint8_t *frame, bool lightSleep) {
   const uint32_t start = millis();
   Serial.printf("[EPD] frame write begin, bytes=%u\n", EPD_FRAME_BYTES);
   Serial.flush();
@@ -167,5 +175,5 @@ bool EPD_displayNative(const uint8_t *frame) {
   EPD_W21_WriteDATA_Bulk(frame, EPD_FRAME_BYTES);
   Serial.printf("[EPD] frame write done, elapsed=%lu ms\n", (unsigned long)(millis() - start));
   Serial.flush();
-  return EPD_refresh();
+  return EPD_refresh(lightSleep);
 }

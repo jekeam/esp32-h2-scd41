@@ -52,6 +52,20 @@ constexpr bool zoneAndFailure() {
   return !state.retryNeeded && !shouldRefresh(state, 2, 0);
 }
 
+constexpr bool addedLowZone() {
+  State state = defaultState();
+  recordSuccess(state, 707, 18.0f, 46.0f, 1);
+  if (!shouldRefresh(state, 0, 0)) return false;
+  recordSuccess(state, 394, 18.0f, 46.0f, 0);
+  if (shouldRefresh(state, 0, 0) || !shouldRefresh(state, 1, 0)) return false;
+  recordSuccess(state, 5000, 18.0f, 46.0f, 5);
+  if (!valid(state)) return false;
+  state.version = 1;
+  beginWake(state, true, true);
+  return !state.hasFrame && shouldRefresh(state, 1, 0);
+}
+
+static_assert(addedLowZone(), "Crossing the new low zone redraws; old zone schema is invalidated");
 static_assert(sixSleepCycles(), "Refresh on sixth timer wake, not seventh");
 static_assert(coldBootAndCorruption(), "Cold boot or invalid RTC must redraw");
 static_assert(buttonWakeAndOffline(), "BOOT is not a full sleep cycle; offline time still counts");

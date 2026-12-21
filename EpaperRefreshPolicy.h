@@ -4,7 +4,7 @@
 
 namespace epaper_policy {
 constexpr uint32_t kMagic = 0x45504431;
-constexpr uint16_t kVersion = 1;
+constexpr uint16_t kVersion = 2;
 constexpr uint32_t kCycleMs = 10UL * 60UL * 1000UL;
 constexpr uint8_t kRefreshCycles = 6;
 
@@ -27,7 +27,7 @@ constexpr State defaultState() {
 constexpr bool valid(const State &state) {
   return state.magic == kMagic && state.version == kVersion &&
          state.cyclesSinceEpd <= kRefreshCycles &&
-         (!state.hasFrame || (state.lastDisplayedZone <= 4 && state.lastDisplayedCo2 != 0));
+         (!state.hasFrame || (state.lastDisplayedZone <= 5 && state.lastDisplayedCo2 != 0));
 }
 
 constexpr void beginWake(State &state, bool deepSleepWake, bool timerWake) {
