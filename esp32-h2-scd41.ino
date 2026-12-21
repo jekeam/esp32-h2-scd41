@@ -605,7 +605,7 @@ static uint8_t airQualityBand(uint16_t ppm) {
   return 5;
 }
 
-static uint8_t epdPpmTextColor(uint16_t ppm) {
+static uint8_t epdCo2Color(uint16_t ppm) {
   if (ppm >= orange_ppm) return EPD_COLOR_RED;
   if (ppm >= green_ppm) return EPD_COLOR_YELLOW;
   return EPD_COLOR_BLACK;
@@ -620,26 +620,16 @@ static uint8_t epdLinkTextColor(int16_t lqi, const char *label) {
 }
 
 static void drawTemperatureIcon(int16_t x, int16_t y) {
-  epdCanvas.fillRoundRect(x + 8, y, 5, 13, 2, EPD_COLOR_YELLOW);
-  epdCanvas.fillCircle(x + 10, y + 15, 4, EPD_COLOR_YELLOW);
-  epdCanvas.drawRoundRect(x + 7, y, 7, 14, 3, EPD_COLOR_BLACK);
-  epdCanvas.drawCircle(x + 10, y + 15, 4, EPD_COLOR_BLACK);
-  epdCanvas.drawFastVLine(x + 10, y + 4, 11, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 14, y + 4, 3, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 14, y + 8, 2, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 14, y + 12, 3, EPD_COLOR_BLACK);
+  epdCanvas.drawRoundRect(x - 3, y, 7, 16, 3, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 16, 5, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 16, 4, EPD_COLOR_WHITE);
+  epdCanvas.fillCircle(x, y + 16, 2, EPD_COLOR_BLACK);
+  epdCanvas.drawFastVLine(x, y + 6, 10, EPD_COLOR_BLACK);
 }
 
 static void drawHumidityIcon(int16_t x, int16_t y) {
-  epdCanvas.fillTriangle(x + 10, y, x + 4, y + 11, x + 16, y + 11, EPD_COLOR_RED);
-  epdCanvas.fillCircle(x + 10, y + 12, 6, EPD_COLOR_RED);
-  epdCanvas.drawLine(x + 10, y, x + 4, y + 11, EPD_COLOR_BLACK);
-  epdCanvas.drawLine(x + 10, y, x + 16, y + 11, EPD_COLOR_BLACK);
-  epdCanvas.drawLine(x + 4, y + 11, x + 6, y + 17, EPD_COLOR_BLACK);
-  epdCanvas.drawLine(x + 16, y + 11, x + 14, y + 17, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 7, y + 18, 7, EPD_COLOR_BLACK);
-  epdCanvas.drawPixel(x + 6, y + 17, EPD_COLOR_BLACK);
-  epdCanvas.drawPixel(x + 14, y + 17, EPD_COLOR_BLACK);
+  epdCanvas.fillTriangle(x, y, x - 6, y + 12, x + 6, y + 12, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 13, 6, EPD_COLOR_BLACK);
 }
 
 static void printTextAt(int16_t x, int16_t y, uint8_t size, const char *text, uint16_t color, bool bold = true) {
@@ -653,18 +643,25 @@ static void printTextAt(int16_t x, int16_t y, uint8_t size, const char *text, ui
   }
 }
 
-static void printOutlinedCo2(int16_t x, int16_t y, uint8_t size, const char *text, uint16_t color) {
-  if (color != EPD_COLOR_BLACK) {
-    for (int8_t dy = -1; dy <= 1; ++dy) {
-      for (int8_t dx = -1; dx <= 1; ++dx) {
-        if (dx == 0 && dy == 0) continue;
-        printTextAt(x + dx, y + dy, size, text, EPD_COLOR_BLACK);
-        printTextAt(x + dx, y + dy + 1, size, text, EPD_COLOR_BLACK);
-      }
-    }
+static void drawCo2Header(uint16_t ppm) {
+  char text[6];
+  snprintf(text, sizeof(text), "%u", ppm);
+  const int16_t columns = strlen(text) * 6 - 1;
+  const uint8_t scale = min(7, 125 / columns);
+  const int16_t x = (132 - columns * scale - 1) / 2;
+  epdCanvas.setTextSize(scale, 6);
+  epdCanvas.setTextColor(EPD_COLOR_BLACK);
+  for (int dx = 0; dx <= 1; ++dx) {
+    epdCanvas.setCursor(x + dx, 6);
+    epdCanvas.print(text);
   }
-  printTextAt(x, y, size, text, color);
-  printTextAt(x, y + 1, size, text, color);
+
+  const uint8_t color = epdCo2Color(ppm);
+  const int16_t row = color == EPD_COLOR_RED ? 0 : color == EPD_COLOR_YELLOW ? 1 : 2;
+  epdCanvas.fillRect(132, 6, 15, 43, EPD_COLOR_BLACK);
+  for (int i = 0; i < 3; ++i) {
+    epdCanvas.fillRect(134, 8 + 14 * i, 11, 11, i == row ? color : EPD_COLOR_WHITE);
+  }
 }
 
 static void printRightAligned(int16_t right, int16_t y, uint8_t size, const char *text, uint16_t color, bool bold = true) {
@@ -775,71 +772,38 @@ static void formatZigbeeLabel(char *out, size_t len) {
 static void drawEpaperHistory(uint16_t currentCo2) {
   // Preview the current point without committing it to RTC before refresh succeeds.
   const epaper_history::State &history = g_rtcEpaperHistory;
-  const uint8_t visibleSlots = 20;
-  const uint8_t previousCount = history.count < visibleSlots ? history.count : visibleSlots - 1;
-  const uint8_t visibleCount = previousCount + 1;
-  const uint8_t first = history.count - previousCount;
-  uint16_t values[visibleSlots];
-  for (uint8_t i = 0; i < previousCount; ++i) {
-    values[i] = epaper_history::at(history, first + i);
+  constexpr uint8_t slots = 16;
+  const uint8_t previous = history.count < slots ? history.count : slots - 1;
+  uint16_t values[slots];
+  uint16_t low = currentCo2, high = currentCo2;
+  for (uint8_t i = 0; i < previous; ++i) {
+    values[i] = epaper_history::at(history, history.count - previous + i);
+    low = min(low, values[i]);
+    high = max(high, values[i]);
   }
-  values[previousCount] = currentCo2;
-  uint16_t minimum = values[0];
-  uint16_t maximum = minimum;
-  for (uint8_t i = 1; i < visibleCount; ++i) {
-    const uint16_t value = values[i];
-    if (value < minimum) minimum = value;
-    if (value > maximum) maximum = value;
+  values[previous] = currentCo2;
+
+  char label[6];
+  snprintf(label, sizeof(label), "%u", low);
+  printTextAt(5, 111, 1, label, EPD_COLOR_BLACK);
+  snprintf(label, sizeof(label), "%u", high);
+  printTextAt(147 - strlen(label) * 6, 54, 1, label, EPD_COLOR_BLACK);
+
+  // Keep the latest sample at the right edge even while history fills.
+  int16_t x[slots], y[slots];
+  for (uint8_t i = 0; i <= previous; ++i) {
+    x[i] = 144 - ((previous - i) * 137 + 7) / (slots - 1);
+    y[i] = high == low ? 86 : 104 - (values[i] - low) * 36 / (high - low);
+    if (i) epdCanvas.drawLine(x[i-1], y[i-1], x[i], y[i], EPD_COLOR_BLACK);
   }
-
-  char label[16];
-  snprintf(label, sizeof(label), "%u", minimum);
-  printTextAt(5, 114, 1, label, EPD_COLOR_BLACK);
-  snprintf(label, sizeof(label), "%u", maximum);
-  printTextAt(147 - strlen(label) * 6, 63, 1, label, EPD_COLOR_BLACK);
-
-  const int16_t left = 5;
-  const int16_t right = 146;
-  const int16_t top = 80;
-  const int16_t bottom = 110;  // Leave a pixel between the outline and minimum label.
-  const auto graphY = [&](int32_t value) -> int16_t {
-    if (minimum == maximum) return (top + bottom) / 2;
-    return bottom - (value - minimum) * (bottom - top) / (maximum - minimum);
-  };
-  if (visibleCount == 1) {
-    epdCanvas.fillRect(right - 2, graphY(minimum) - 2, 6, 6, EPD_COLOR_BLACK);
-    epdCanvas.fillRect(right - 1, graphY(minimum) - 1, 4, 4, epdPpmTextColor(minimum));
-    return;
-  }
-
-  // Interpolate per pixel so color changes occur at the actual CO2 thresholds.
-  const auto graphValue = [&](int16_t x) -> int32_t {
-    const int32_t position = (x - left) * (visibleCount - 1);
-    const uint8_t index = position / (right - left);
-    if (index >= visibleCount - 1) return values[visibleCount - 1];
-    const int32_t a = values[index];
-    const int32_t b = values[index + 1];
-    return a + (b - a) * (position % (right - left)) / (right - left);
-  };
-  // Finish the entire outline before drawing any colored segments.
-  for (uint8_t pass = 0; pass < 2; ++pass) {
-    for (int16_t x = left; x < right; ++x) {
-      const int32_t a = graphValue(x);
-      const int32_t b = graphValue(x + 1);
-      const int16_t y1 = graphY(a);
-      const int16_t y2 = graphY(b);
-      const uint8_t color = pass == 0 ? EPD_COLOR_BLACK : epdPpmTextColor((a + b) / 2);
-      const int8_t firstOffset = pass == 0 ? -2 : -1;
-      const int8_t lastOffset = pass == 0 ? 3 : 2;
-      for (int8_t offset = firstOffset; offset <= lastOffset; ++offset) {
-        epdCanvas.drawLine(x, y1 + offset, x + 1, y2 + offset, color);
-      }
-    }
+  for (uint8_t i = 0; i <= previous; ++i) {
+    epdCanvas.fillCircle(x[i], y[i], 4, EPD_COLOR_BLACK);
+    epdCanvas.fillCircle(x[i], y[i], 3, epdCo2Color(values[i]));
   }
 }
 
 static int16_t drawBottomReading(int16_t left, int16_t right, const char *digits, bool rightAligned) {
-  uint8_t size = 4;
+  uint8_t size = 3;
   int16_t width;
   do {
     width = strlen(digits) * 6 * size - size + 1;
@@ -847,7 +811,7 @@ static int16_t drawBottomReading(int16_t left, int16_t right, const char *digits
     --size;
   } while (true);
   const int16_t x = rightAligned ? right - width + 1 : left;
-  const int16_t digitsY = 150 - 7 * size;
+  const int16_t digitsY = 146 - 7 * size;
   printTextAt(x, digitsY, size, digits, EPD_COLOR_BLACK, true);
   printTextAt(x, digitsY + 1, size, digits, EPD_COLOR_BLACK, true);
   return x;
@@ -855,26 +819,19 @@ static int16_t drawBottomReading(int16_t left, int16_t right, const char *digits
 
 static void renderEpaperFrame(uint16_t co2ppm, float tempC, float rh, const char *zigbeeLabel, int16_t lqi, int8_t rssi, uint32_t frameSeq) {
   char buf[24];
-  const uint8_t ppmTextColor = epdPpmTextColor(co2ppm);
-
   epdCanvas.clear(EPD_COLOR_WHITE);
   epdCanvas.drawRect(0, 0, EPD_WIDTH, EPD_HEIGHT, EPD_COLOR_BLACK);
   epdCanvas.setTextWrap(false);
-
-  snprintf(buf, sizeof(buf), "%u", co2ppm);
-  uint8_t co2Size = (EPD_WIDTH - 4) / (strlen(buf) * 6);
-  if (co2Size > 7) co2Size = 7;
-  const int16_t co2Width = strlen(buf) * 6 * co2Size;
-  printOutlinedCo2((EPD_WIDTH - co2Width) / 2, 3, co2Size, buf, ppmTextColor);
+  drawCo2Header(co2ppm);
   drawEpaperHistory(co2ppm);
 
   snprintf(buf, sizeof(buf), "%ld", lroundf(tempC));
-  const int16_t temperatureX = drawBottomReading(17, 74, buf, false);
-  drawTemperatureIcon(temperatureX - 21, 129);
+  drawBottomReading(25, 77, buf, false);
+  drawTemperatureIcon(14, 125);
 
   snprintf(buf, sizeof(buf), "%.0f", rh);
-  const int16_t humidityX = drawBottomReading(91, EPD_WIDTH - 3, buf, true);
-  drawHumidityIcon(humidityX - 20, 129);
+  const int16_t humidityX = drawBottomReading(92, 145, buf, true);
+  drawHumidityIcon(humidityX - 11, 126);
 }
 
 static bool epaperBusyOrPending() {
