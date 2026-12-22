@@ -4,9 +4,10 @@
 
 namespace epaper_policy {
 constexpr uint32_t kMagic = 0x45504431;
-constexpr uint16_t kVersion = 2;
+constexpr uint16_t kVersion = 3;
 constexpr uint32_t kCycleMs = 10UL * 60UL * 1000UL;
-constexpr uint8_t kRefreshCycles = 6;
+constexpr uint8_t kRefreshCycles = 9;
+constexpr uint8_t kWarningCycles = 3;
 
 struct State {
   uint32_t magic;
@@ -27,7 +28,7 @@ constexpr State defaultState() {
 constexpr bool valid(const State &state) {
   return state.magic == kMagic && state.version == kVersion &&
          state.cyclesSinceEpd <= kRefreshCycles &&
-         (!state.hasFrame || (state.lastDisplayedZone <= 5 && state.lastDisplayedCo2 != 0));
+         (!state.hasFrame || (state.lastDisplayedZone <= 2 && state.lastDisplayedCo2 != 0));
 }
 
 constexpr void beginWake(State &state, bool deepSleepWake, bool timerWake) {
@@ -39,12 +40,17 @@ constexpr void beginWake(State &state, bool deepSleepWake, bool timerWake) {
 }
 
 constexpr bool periodicDue(const State &state, uint32_t awakeSinceFrameMs) {
-  return state.cyclesSinceEpd >= kRefreshCycles ||
-         awakeSinceFrameMs >= (kRefreshCycles - state.cyclesSinceEpd) * kCycleMs;
+  const uint8_t cycles = state.lastDisplayedZone ? kWarningCycles : kRefreshCycles;
+  return state.cyclesSinceEpd >= cycles ||
+         awakeSinceFrameMs >= (cycles - state.cyclesSinceEpd) * kCycleMs;
 }
 
-constexpr bool shouldRefresh(const State &state, uint8_t zone, uint32_t awakeSinceFrameMs) {
+constexpr bool shouldRefresh(const State &state, uint8_t zone, uint16_t ppm, uint32_t awakeSinceFrameMs) {
+  const int delta = int(ppm) - state.lastDisplayedCo2;
   return !state.hasFrame || state.retryNeeded || zone != state.lastDisplayedZone ||
+         delta >= 200 || delta <= -200 ||
+         (ppm < 400 && state.lastDisplayedCo2 >= 400) ||
+         (ppm >= 2000 && state.lastDisplayedCo2 < 2000) ||
          periodicDue(state, awakeSinceFrameMs);
 }
 

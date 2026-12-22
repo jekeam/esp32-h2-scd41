@@ -27,6 +27,7 @@
 #include "Display_EPD_W21_spi.h"
 #include "EpaperRefreshPolicy.h"
 #include "EpaperHistory.h"
+#include <time.h>
 #include "MeasurementSleep.h"
 #include "ReportPolicy.h"
 
@@ -596,18 +597,9 @@ static uint8_t epdStatusColor(uint16_t ppm) {
   return EPD_COLOR_WHITE;
 }
 
-static uint8_t airQualityBand(uint16_t ppm) {
-  if (ppm < 400) return 0;
-  if (ppm < green_ppm) return 1;
-  if (ppm < yellow_ppm) return 2;
-  if (ppm < orange_ppm) return 3;
-  if (ppm < red_ppm) return 4;
-  return 5;
-}
-
 static uint8_t epdCo2Color(uint16_t ppm) {
-  if (ppm >= orange_ppm) return EPD_COLOR_RED;
-  if (ppm >= green_ppm) return EPD_COLOR_YELLOW;
+  if (ppm >= 1500) return EPD_COLOR_RED;
+  if (ppm >= 1000) return EPD_COLOR_YELLOW;
   return EPD_COLOR_BLACK;
 }
 
@@ -620,16 +612,16 @@ static uint8_t epdLinkTextColor(int16_t lqi, const char *label) {
 }
 
 static void drawTemperatureIcon(int16_t x, int16_t y) {
-  epdCanvas.drawRoundRect(x - 3, y, 7, 16, 3, EPD_COLOR_BLACK);
-  epdCanvas.fillCircle(x, y + 16, 5, EPD_COLOR_BLACK);
-  epdCanvas.fillCircle(x, y + 16, 4, EPD_COLOR_WHITE);
-  epdCanvas.fillCircle(x, y + 16, 2, EPD_COLOR_BLACK);
-  epdCanvas.drawFastVLine(x, y + 6, 10, EPD_COLOR_BLACK);
+  epdCanvas.drawRoundRect(x - 2, y, 5, 14, 2, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 13, 4, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 13, 3, EPD_COLOR_WHITE);
+  epdCanvas.fillCircle(x, y + 13, 2, EPD_COLOR_RED);
+  epdCanvas.drawFastVLine(x, y + 4, 10, EPD_COLOR_RED);
 }
 
 static void drawHumidityIcon(int16_t x, int16_t y) {
-  epdCanvas.fillTriangle(x, y, x - 6, y + 12, x + 6, y + 12, EPD_COLOR_BLACK);
-  epdCanvas.fillCircle(x, y + 13, 6, EPD_COLOR_BLACK);
+  epdCanvas.fillTriangle(x, y, x - 5, y + 10, x + 5, y + 10, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 11, 5, EPD_COLOR_BLACK);
 }
 
 static void printTextAt(int16_t x, int16_t y, uint8_t size, const char *text, uint16_t color, bool bold = true) {
@@ -643,24 +635,21 @@ static void printTextAt(int16_t x, int16_t y, uint8_t size, const char *text, ui
   }
 }
 
-static void drawCo2Header(uint16_t ppm) {
+static void drawCo2Header(uint16_t ppm, uint8_t warning) {
+  if (warning) {
+    epdCanvas.fillRect(4, 4, 144, 50, EPD_COLOR_BLACK);
+    epdCanvas.fillRect(6, 6, 140, 46, warning == 2 ? EPD_COLOR_RED : EPD_COLOR_YELLOW);
+  }
   char text[6];
   snprintf(text, sizeof(text), "%u", ppm);
   const int16_t columns = strlen(text) * 6 - 1;
-  const uint8_t scale = min(7, 125 / columns);
-  const int16_t x = (132 - columns * scale - 1) / 2;
+  const uint8_t scale = min(7, 132 / columns);
+  const int16_t x = (EPD_WIDTH - columns * scale - 1) / 2;
   epdCanvas.setTextSize(scale, 6);
-  epdCanvas.setTextColor(EPD_COLOR_BLACK);
+  epdCanvas.setTextColor(warning == 2 ? EPD_COLOR_WHITE : EPD_COLOR_BLACK);
   for (int dx = 0; dx <= 1; ++dx) {
-    epdCanvas.setCursor(x + dx, 6);
+    epdCanvas.setCursor(x + dx, 8);
     epdCanvas.print(text);
-  }
-
-  const uint8_t color = epdCo2Color(ppm);
-  const int16_t row = color == EPD_COLOR_RED ? 0 : color == EPD_COLOR_YELLOW ? 1 : 2;
-  epdCanvas.fillRect(132, 6, 15, 43, EPD_COLOR_BLACK);
-  for (int i = 0; i < 3; ++i) {
-    epdCanvas.fillRect(134, 8 + 14 * i, 11, 11, i == row ? color : EPD_COLOR_WHITE);
   }
 }
 
@@ -769,41 +758,39 @@ static void formatZigbeeLabel(char *out, size_t len) {
   }
 }
 
-static void drawEpaperHistory(uint16_t currentCo2) {
-  // Preview the current point without committing it to RTC before refresh succeeds.
-  const epaper_history::State &history = g_rtcEpaperHistory;
-  constexpr uint8_t slots = 16;
-  const uint8_t previous = history.count < slots ? history.count : slots - 1;
+static void drawEpaperHistory() {
+  constexpr uint8_t slots = epaper_history::kSlots;
   uint16_t values[slots];
-  uint16_t low = currentCo2, high = currentCo2;
-  for (uint8_t i = 0; i < previous; ++i) {
-    values[i] = epaper_history::at(history, history.count - previous + i);
-    low = min(low, values[i]);
-    high = max(high, values[i]);
+  epaper_history::averages(g_rtcEpaperHistory, values);
+  uint16_t low = UINT16_MAX, high = 0;
+  for (uint16_t ppm : values) {
+    if (!ppm) continue;
+    low = min(low, ppm);
+    high = max(high, ppm);
   }
-  values[previous] = currentCo2;
-
+  if (!high) return;
   char label[6];
   snprintf(label, sizeof(label), "%u", low);
-  printTextAt(5, 111, 1, label, EPD_COLOR_BLACK);
+  printTextAt(5, 115, 1, label, EPD_COLOR_BLACK);
   snprintf(label, sizeof(label), "%u", high);
-  printTextAt(147 - strlen(label) * 6, 54, 1, label, EPD_COLOR_BLACK);
+  printTextAt(147 - strlen(label) * 6, 57, 1, label, EPD_COLOR_BLACK);
 
-  // Keep the latest sample at the right edge even while history fills.
   int16_t x[slots], y[slots];
-  for (uint8_t i = 0; i <= previous; ++i) {
-    x[i] = 144 - ((previous - i) * 137 + 7) / (slots - 1);
-    y[i] = high == low ? 86 : 104 - (values[i] - low) * 36 / (high - low);
-    if (i) epdCanvas.drawLine(x[i-1], y[i-1], x[i], y[i], EPD_COLOR_BLACK);
+  for (uint8_t i = 0; i < slots; ++i) {
+    if (!values[i]) continue;
+    x[i] = 144 - ((slots - 1 - i) * 137 + 7) / (slots - 1);
+    y[i] = high == low ? 90 : 108 - (values[i] - low) * 37 / (high - low);
+    if (i && values[i-1]) epdCanvas.drawLine(x[i-1], y[i-1], x[i], y[i], EPD_COLOR_BLACK);
   }
-  for (uint8_t i = 0; i <= previous; ++i) {
+  for (uint8_t i = 0; i < slots; ++i) {
+    if (!values[i]) continue;
     epdCanvas.fillCircle(x[i], y[i], 4, EPD_COLOR_BLACK);
     epdCanvas.fillCircle(x[i], y[i], 3, epdCo2Color(values[i]));
   }
 }
 
 static int16_t drawBottomReading(int16_t left, int16_t right, const char *digits, bool rightAligned) {
-  uint8_t size = 3;
+  uint8_t size = 2;
   int16_t width;
   do {
     width = strlen(digits) * 6 * size - size + 1;
@@ -822,16 +809,16 @@ static void renderEpaperFrame(uint16_t co2ppm, float tempC, float rh, const char
   epdCanvas.clear(EPD_COLOR_WHITE);
   epdCanvas.drawRect(0, 0, EPD_WIDTH, EPD_HEIGHT, EPD_COLOR_BLACK);
   epdCanvas.setTextWrap(false);
-  drawCo2Header(co2ppm);
-  drawEpaperHistory(co2ppm);
+  drawCo2Header(co2ppm, epaper_history::warning(g_rtcEpaperHistory));
+  drawEpaperHistory();
 
   snprintf(buf, sizeof(buf), "%ld", lroundf(tempC));
-  drawBottomReading(25, 77, buf, false);
-  drawTemperatureIcon(14, 125);
+  drawBottomReading(23, 77, buf, false);
+  drawTemperatureIcon(13, 130);
 
   snprintf(buf, sizeof(buf), "%.0f", rh);
   const int16_t humidityX = drawBottomReading(92, 145, buf, true);
-  drawHumidityIcon(humidityX - 11, 126);
+  drawHumidityIcon(humidityX - 11, 130);
 }
 
 static bool epaperBusyOrPending() {
@@ -944,7 +931,6 @@ static void runEpaperRefresh(uint16_t co2ppm, float tempC, float rh, bool force,
 
   g_rtcEpaperFrameSeq = frameSeq;
   g_epaperFrameSeq = frameSeq;
-  epaper_history::append(g_rtcEpaperHistory, co2ppm);
   lastEpaper = millis();
   lastEpaperCO2 = co2ppm;
   lastEpaperTempC = tempC;
@@ -989,9 +975,9 @@ static void epaperTask(void *parameter) {
 }
 
 static void refreshEpaperIfNeeded(uint16_t co2ppm, float tempC, float rh, const char *zigbeeLabel) {
-  const uint8_t zone = airQualityBand(co2ppm);
+  const uint8_t zone = epaper_history::warning(g_rtcEpaperHistory);
   const uint32_t awakeMs = millis() - g_epaperPolicyBaseMs;
-  if (!epaper_policy::shouldRefresh(g_rtcEpaper, zone, awakeMs)) {
+  if (!epaper_policy::shouldRefresh(g_rtcEpaper, zone, co2ppm, awakeMs)) {
     Serial.printf("[EPD] skip: RTC frame retained, cycles=%u/6, zone=%u, displayed=%u, current=%u ppm\n",
                   g_rtcEpaper.cyclesSinceEpd, zone, g_rtcEpaper.lastDisplayedCo2, co2ppm);
     return;
@@ -1005,7 +991,7 @@ static void updateEpaper(uint16_t co2ppm, float tempC, float rh, bool force = fa
   const uint32_t now = millis();
   const uint32_t age = lastEpaper ? now - lastEpaper : 0;
   const uint32_t refreshIntervalMs = epaperRefreshIntervalMs();
-  const uint8_t currentBand = airQualityBand(co2ppm);
+  const uint8_t currentBand = epaper_history::warning(g_rtcEpaperHistory);
   const bool firstDraw = !hasEpaperMeasurement;
   const bool changeReady = !lastEpaper || (age >= refreshIntervalMs);
   const bool periodicReady = lastEpaper && (age >= refreshIntervalMs);
@@ -1016,7 +1002,7 @@ static void updateEpaper(uint16_t co2ppm, float tempC, float rh, bool force = fa
                             || fabsf(rh - lastEpaperRh) >= EPAPER_RH_DELTA;
 
   const bool shouldRefresh = force || epaper_policy::shouldRefresh(
-      g_rtcEpaper, currentBand, now - g_epaperPolicyBaseMs);
+      g_rtcEpaper, currentBand, co2ppm, now - g_epaperPolicyBaseMs);
 
   if (!shouldRefresh) {
     if (!lastEpaperSkipLog || now - lastEpaperSkipLog >= EPAPER_SKIP_LOG_MS) {
@@ -1439,6 +1425,8 @@ static bool readScd4xSingleShot(uint16_t &co2ppm, float &tempC, float &rh) {
 
   if (!count) return false;
   co2ppm = (sum + count / 2) / count;
+  // RTC-backed seconds continue through deep sleep; no network clock needed.
+  epaper_history::append(g_rtcEpaperHistory, static_cast<uint32_t>(time(nullptr)), co2ppm);
   Serial.printf("[SCD4x] CO2=%u ppm, valid=%u/2\n", co2ppm, count);
   return true;
 }
@@ -1734,7 +1722,7 @@ static void serviceEpaperRecovery(uint32_t now) {
   char zbLabel[12];
   formatZigbeeLabel(zbLabel, sizeof(zbLabel));
   runEpaperRefresh(g_lastCO2, g_lastTempC, g_lastRh, true, !hasEpaperMeasurement, true,
-                   lastEpaperBand, airQualityBand(g_lastCO2), g_zigbeeLqi, g_zigbeeRssi, zbLabel);
+                   lastEpaperBand, epaper_history::warning(g_rtcEpaperHistory), g_zigbeeLqi, g_zigbeeRssi, zbLabel);
   g_lastEpaperRecoveryAttempt = millis();
   if (g_lastEpaperRefreshOk) {
     g_epaperRecoveryNeeded = false;
