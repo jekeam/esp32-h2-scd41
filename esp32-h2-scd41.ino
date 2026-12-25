@@ -612,16 +612,16 @@ static uint8_t epdLinkTextColor(int16_t lqi, const char *label) {
 }
 
 static void drawTemperatureIcon(int16_t x, int16_t y) {
-  epdCanvas.drawRoundRect(x - 2, y, 5, 14, 2, EPD_COLOR_BLACK);
-  epdCanvas.fillCircle(x, y + 13, 4, EPD_COLOR_BLACK);
-  epdCanvas.fillCircle(x, y + 13, 3, EPD_COLOR_WHITE);
-  epdCanvas.fillCircle(x, y + 13, 2, EPD_COLOR_RED);
-  epdCanvas.drawFastVLine(x, y + 4, 10, EPD_COLOR_RED);
+  epdCanvas.drawRoundRect(x - 3, y, 7, 16, 3, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 16, 5, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 16, 4, EPD_COLOR_WHITE);
+  epdCanvas.fillCircle(x, y + 16, 3, EPD_COLOR_RED);
+  epdCanvas.drawFastVLine(x, y + 4, 12, EPD_COLOR_RED);
 }
 
 static void drawHumidityIcon(int16_t x, int16_t y) {
-  epdCanvas.fillTriangle(x, y, x - 5, y + 10, x + 5, y + 10, EPD_COLOR_BLACK);
-  epdCanvas.fillCircle(x, y + 11, 5, EPD_COLOR_BLACK);
+  epdCanvas.fillTriangle(x, y, x - 6, y + 12, x + 6, y + 12, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 13, 6, EPD_COLOR_BLACK);
 }
 
 static void printTextAt(int16_t x, int16_t y, uint8_t size, const char *text, uint16_t color, bool bold = true) {
@@ -790,7 +790,7 @@ static void drawEpaperHistory() {
 }
 
 static int16_t drawBottomReading(int16_t left, int16_t right, const char *digits, bool rightAligned) {
-  uint8_t size = 2;
+  uint8_t size = 3;
   int16_t width;
   do {
     width = strlen(digits) * 6 * size - size + 1;
@@ -814,11 +814,11 @@ static void renderEpaperFrame(uint16_t co2ppm, float tempC, float rh, const char
 
   snprintf(buf, sizeof(buf), "%ld", lroundf(tempC));
   drawBottomReading(23, 77, buf, false);
-  drawTemperatureIcon(13, 130);
+  drawTemperatureIcon(13, 125);
 
   snprintf(buf, sizeof(buf), "%.0f", rh);
   const int16_t humidityX = drawBottomReading(92, 145, buf, true);
-  drawHumidityIcon(humidityX - 11, 130);
+  drawHumidityIcon(humidityX - 11, 126);
 }
 
 static bool epaperBusyOrPending() {
