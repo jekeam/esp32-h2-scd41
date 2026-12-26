@@ -9,7 +9,7 @@
 #define EPD_BUSY_PIN 0
 #endif
 #ifndef EPD_RST_PIN
-#define EPD_RST_PIN 1
+#define EPD_RST_PIN 12
 #endif
 #ifndef EPD_DC_PIN
 #define EPD_DC_PIN 2

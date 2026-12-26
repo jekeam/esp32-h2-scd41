@@ -3,9 +3,11 @@
 #endif
 
 #include <Wire.h>
+#include <atomic>
 #include <Zigbee.h>
 #include <Preferences.h>
 #include <esp_zigbee_core.h>
+#include <zcl/esp_zigbee_zcl_power_config.h>
 #include <esp_err.h>
 #include <esp_ieee802154.h>
 #include <esp_sleep.h>
@@ -25,6 +27,11 @@
 #include "Display_EPD_W21.h"
 #include "Display_EPD_W21_spi.h"
 #include "EpaperRefreshPolicy.h"
+#include "EpaperHistory.h"
+#include "EpaperClock.h"
+#include <time.h>
+#include "MeasurementSleep.h"
+#include "ReportPolicy.h"
 
 // ---------- Pins ----------
 #define I2C_SDA 10  // ESP32-H2 Super Mini
@@ -34,7 +41,9 @@
 #define WS2812_LEDS 1
 
 // DESPI-C02 wiring is defined in Display_EPD_W21_spi.h:
-// BUSY=GPIO0, RES=GPIO1, D/C=GPIO2, CS=GPIO3, SCK=GPIO4, SDI/MOSI=GPIO5.
+// BUSY=GPIO0, RES=GPIO12, D/C=GPIO2, CS=GPIO3, SCK=GPIO4, SDI/MOSI=GPIO5.
+static constexpr uint8_t BATTERY_PIN = 1;
+static_assert(EPD_RST_PIN != BATTERY_PIN, "Battery ADC must not drive EPD reset");
 
 // ---------- SCD4x ----------
 static constexpr uint8_t SCD4X_I2C_ADDR = 0x62;
@@ -44,21 +53,22 @@ static constexpr uint8_t SCD4X_I2C_ADDR = 0x62;
 #define EP_CO2 11
 #define EP_LED_DIM 12
 #define EP_DISPLAY_REFRESH 14
+#define EP_BATTERY_VOLTAGE 15
 
 // ---------- Timing ----------
 static constexpr uint32_t SENSOR_POLL_MS = 1000;
 static constexpr uint32_t ZB_REPORT_MS = 30000;
 static constexpr uint32_t DEEP_SLEEP_INTERVAL_MS = epaper_policy::kCycleMs;
 static constexpr uint32_t DEEP_SLEEP_ZIGBEE_READY_MS = 90000;
-static constexpr uint32_t DEEP_SLEEP_REPORT_ACK_MS = 12000;
-static constexpr uint32_t DEEP_SLEEP_REPORT_RETRY_MS = 3000;
+static constexpr uint32_t PAIRED_CONNECT_MS = 15000;
+static constexpr uint32_t DEEP_SLEEP_REPORT_ACK_MS = report_policy::timeoutMs;
 static constexpr uint32_t DEEP_SLEEP_RETRY_AWAKE_MS = 15000;
 static constexpr uint32_t EPAPER_RECOVERY_RETRY_MS = 60000;
 static constexpr uint32_t ZIGBEE_BEGIN_RESTART_DELAY_MS = 15000;
 static constexpr uint32_t ZIGBEE_PAIRING_INTERVIEW_WAIT_MS = 180000;
 static constexpr uint32_t ZIGBEE_INTERVIEW_SETTLE_MS = 180000;
 static constexpr uint16_t ZIGBEE_SCHEMA_VERSION = 2;
-static constexpr uint8_t DEEP_SLEEP_REPORT_ATTEMPTS = 3;
+static constexpr uint8_t DEEP_SLEEP_REPORT_ATTEMPTS = report_policy::attempts;
 static constexpr uint16_t DISPLAY_REFRESH_INTERVAL_MIN = 1;
 static constexpr uint16_t DISPLAY_REFRESH_INTERVAL_MAX = 60;
 static constexpr uint16_t DISPLAY_REFRESH_INTERVAL_DEFAULT_MIN = 1;
@@ -265,10 +275,149 @@ static uint16_t red_ppm = 4999;
 Adafruit_NeoPixel pixels(WS2812_LEDS, WS2812_GPIO, NEO_GRB + NEO_KHZ800);
 SensirionI2cScd4x scd4x;
 
-ZigbeeTempSensor zbTempHum(EP_TEMP_HUM);
+RTC_DATA_ATTR static epaper_clock::Anchor g_clockAnchor;
+static portMUX_TYPE clockMux = portMUX_INITIALIZER_UNLOCKED;
+
+static epaper_clock::Anchor clockSnapshot() {
+  portENTER_CRITICAL(&clockMux);
+  const auto copy = g_clockAnchor;
+  portEXIT_CRITICAL(&clockMux);
+  return copy;
+}
+
+// Arduino's APS handler also tracks bind/unbind requests. Always forward to it.
+extern bool zb_apsde_data_indication_handler(esp_zb_apsde_data_ind_t ind);
+
+class TimedTempSensor : public ZigbeeTempSensor {
+public:
+  using ZigbeeTempSensor::ZigbeeTempSensor;
+
+  bool enableBattery(uint8_t percent, uint8_t decivolts) {
+    if (!setPowerSource(ZB_POWER_SOURCE_BATTERY, percent, decivolts)) return false;
+    if (percent != 0xff) return true;
+    // Arduino clamps 0xff (ZCL unknown) to 100%; restore it before registration.
+    auto *power = esp_zb_cluster_list_get_cluster(_cluster_list, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG,
+                                                ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    return power && esp_zb_cluster_update_attr(power, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_PERCENTAGE_REMAINING_ID,
+                                              &percent) == ESP_OK;
+  }
+
+  bool enableClock() {
+    auto *client = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_TIME);
+    enabled = client && esp_zb_cluster_list_add_time_cluster(
+        _cluster_list, client, ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE) == ESP_OK;
+    return enabled;
+  }
+
+  void requestClock() {
+    const uint32_t now = time(nullptr);
+    if (!enabled || requested || epaper_clock::usable(clockSnapshot(), now, epaper_clock::day)) return;
+    if (!esp_zb_lock_acquire(0)) {
+      if (!lockBusyLogged) Serial.println("[Time] Request deferred: Zigbee lock busy");
+      lockBusyLogged = true;
+      return;
+    }
+    uint16_t attr = ESP_ZB_ZCL_ATTR_TIME_TIME_ID;
+    esp_zb_zcl_read_attr_cmd_t req = {};
+    req.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+    req.zcl_basic_cmd.dst_addr_u.addr_short = 0;
+    req.zcl_basic_cmd.dst_endpoint = 1;
+    req.zcl_basic_cmd.src_endpoint = EP_TEMP_HUM;
+    req.clusterID = ESP_ZB_ZCL_CLUSTER_ID_TIME;
+    req.attr_number = 1;
+    req.attr_field = &attr;
+    esp_zb_aps_data_indication_handler_register(traceTimeFrame);
+    requested = true;
+    requestMs = millis();
+    const uint8_t tsn = esp_zb_zcl_read_attr_cmd_req(&req);
+    esp_zb_lock_release();
+    Serial.printf("[Time] Requested UTC from coordinator 0x0000:1 srcEP=%u tsn=%u\n", EP_TEMP_HUM, tsn);
+  }
+
+  void zbReadTimeCluster(const esp_zb_zcl_attribute_t *attr) override {
+    if (attr) {
+      Serial.printf("[Time] ZCL attr=0x%04X type=0x%02X size=%u valuePresent=%u\n",
+                    attr->id, attr->data.type, (unsigned)attr->data.size, attr->data.value != nullptr);
+    }
+    if (!attr || attr->id != ESP_ZB_ZCL_ATTR_TIME_TIME_ID ||
+        attr->data.type != ESP_ZB_ZCL_ATTR_TYPE_UTC_TIME || !attr->data.value ||
+        attr->data.size != sizeof(uint32_t)) {
+      Serial.printf("[Time] Rejected: expected attr=0x0000 type=0x%02X and 4 bytes\n",
+                    ESP_ZB_ZCL_ATTR_TYPE_UTC_TIME);
+      return;
+    }
+    epaper_clock::Anchor a = {static_cast<uint32_t>(time(nullptr)), 0};
+    memcpy(&a.utc, attr->data.value, sizeof(a.utc));
+    if (!epaper_clock::usable(a, a.rtc, 1)) {
+      Serial.printf("[Time] Rejected invalid Zigbee UTC=%lu\n", (unsigned long)a.utc);
+      return;
+    }
+    portENTER_CRITICAL(&clockMux);
+    g_clockAnchor = a;
+    portEXIT_CRITICAL(&clockMux);
+    Serial.printf("[Time] Zigbee UTC received: %lu\n", (unsigned long)a.utc);
+  }
+
+  void logClockResult() const {
+    if (!requested) return;
+    Serial.printf("[Time] Before sleep: elapsed=%lu ms, timeClusterFrames=%u, UTC=%s\n",
+                  (unsigned long)(millis() - requestMs), timeFrames.load(),
+                  epaper_clock::usable(clockSnapshot(), time(nullptr), epaper_clock::day) ? "fresh" : "not synced");
+  }
+
+private:
+  static bool traceTimeFrame(esp_zb_apsde_data_ind_t ind) {
+    if (ind.cluster_id == ESP_ZB_ZCL_CLUSTER_ID_TIME && ind.dst_endpoint == EP_TEMP_HUM) {
+      ++timeFrames;
+      char hex[16 * 3 + 1] = {};
+      for (unsigned i = 0; ind.asdu && i < ind.asdu_length && i < 16; ++i) {
+        snprintf(hex + i * 3, 4, "%02X ", ind.asdu[i]);
+      }
+      Serial.printf("[Time] APS src=0x%04X:%u dstEP=%u status=0x%02X len=%lu ZCL=%s\n",
+                    ind.src_short_addr, ind.src_endpoint, ind.dst_endpoint, ind.status,
+                    (unsigned long)ind.asdu_length, hex);
+    }
+    return zb_apsde_data_indication_handler(ind);
+  }
+
+  inline static std::atomic<unsigned> timeFrames{0};
+  uint32_t requestMs = 0;
+  bool lockBusyLogged = false;
+  bool enabled = false;
+  bool requested = false;
+};
+TimedTempSensor zbTempHum(EP_TEMP_HUM);
+static bool batteryEnabled = false;
+static uint8_t batteryDecivolts = 0xff;
+static uint8_t displayBatteryPercent = 0xff;
 ZigbeeCarbonDioxideSensor zbCO2(EP_CO2);
 ZigbeeDimmableLight zbLedDim(EP_LED_DIM);
 ZigbeeAnalog zbDisplayRefresh(EP_DISPLAY_REFRESH);
+
+class BatteryVoltageSensor : public ZigbeeAnalog {
+ public:
+  BatteryVoltageSensor() : ZigbeeAnalog(EP_BATTERY_VOLTAGE) {}
+
+  bool configure(float volts) {
+    // Omit ApplicationType: Arduino defaults to Celsius, overriding engineering units in ZHA.
+    esp_zb_analog_input_cluster_cfg_t cfg = {};
+    cfg.present_value = volts;
+    cfg.out_of_service = !isfinite(volts);
+    auto *ai = esp_zb_analog_input_cluster_create(&cfg);
+    static char name[] = "\x0f" "Battery voltage";
+    static uint16_t units = 5;  // BACnet volts
+    static float resolution = 0.01f;
+    return ai &&
+        esp_zb_analog_input_cluster_add_attr(ai, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_DESCRIPTION_ID, name) == ESP_OK &&
+        esp_zb_analog_input_cluster_add_attr(ai, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_ENGINEERING_UNITS_ID, &units) == ESP_OK &&
+        esp_zb_analog_input_cluster_add_attr(ai, ESP_ZB_ZCL_ATTR_ANALOG_INPUT_RESOLUTION_ID, &resolution) == ESP_OK &&
+        esp_zb_cluster_list_add_analog_input_cluster(_cluster_list, ai, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE) == ESP_OK;
+  }
+};
+
+static BatteryVoltageSensor zbVoltage;
+static float batteryVolts = NAN;
+static bool voltageEnabled = false;
 
 // ---------- State ----------
 static const uint8_t button = BOOT_PIN;
@@ -277,10 +426,17 @@ static bool g_zigbeeStarted = false;
 static bool g_zigbeeReportingConfigured = false;
 static bool g_zclReady = false;
 static bool g_zhaSeen = false;
-static bool g_co2ReportAckSeen = false;
+static std::atomic<bool> g_co2ReportAckSeen{false};
+static std::atomic<uint8_t> g_reportAcks{0};
 static bool g_deepSleepAllowed = false;
 static bool g_haAdded = false;
 static bool g_haInterviewOk = false;
+static bool g_pairedCycle = false;
+static bool startupWindowOpen() {
+  // Keep native USB available during a manual restart, not on scheduled wakes.
+  return esp_reset_reason() != ESP_RST_DEEPSLEEP && esp_timer_get_time() < 60000000LL;
+}
+static uint32_t g_zigbeeStartMs = 0;
 static bool g_zigbeeTxPowerConfigured = false;
 static bool g_zigbeeTxPowerAppliedAfterJoin = false;
 static bool g_lastZigbeeConnected = false;
@@ -326,10 +482,13 @@ static bool hasEpaperMeasurement = false;
 static uint32_t g_epaperFrameSeq = 0;
 RTC_DATA_ATTR static uint32_t g_rtcEpaperFrameSeq = 0;
 RTC_DATA_ATTR static epaper_policy::State g_rtcEpaper;
+RTC_DATA_ATTR static epaper_history::State g_rtcEpaperHistory;
 static uint32_t g_epaperPolicyBaseMs = 0;
 
 static void restoreEpaperState() {
   const bool deepWake = esp_reset_reason() == ESP_RST_DEEPSLEEP;
+  epaper_history::beginWake(g_rtcEpaperHistory, deepWake);
+  if (!deepWake) g_clockAnchor = {};
   if (!deepWake) {
     g_rtcEpaperFrameSeq = 0;
   }
@@ -563,6 +722,9 @@ static bool isOurZigbeeEndpoint(uint8_t endpoint) {
 }
 
 static void onZigbeeDefaultResponse(zb_cmd_type_t resp_to_cmd, esp_zb_zcl_status_t status, uint8_t endpoint, uint16_t cluster) {
+  if (cluster == ESP_ZB_ZCL_CLUSTER_ID_TIME) {
+    Serial.printf("[Time] Default response: ep=%u cmd=0x%02X status=0x%02X\n", endpoint, (uint8_t)resp_to_cmd, status);
+  }
   if (status != ESP_ZB_ZCL_STATUS_SUCCESS || !isOurZigbeeEndpoint(endpoint)) return;
 
   if (!g_zhaSeen) {
@@ -574,9 +736,10 @@ static void onZigbeeDefaultResponse(zb_cmd_type_t resp_to_cmd, esp_zb_zcl_status
     g_zhaSeenAt = millis();
   }
 
-  if (endpoint == EP_CO2) {
-    g_co2ReportAckSeen = true;
-  }
+  if (endpoint != EP_CO2 && endpoint != EP_TEMP_HUM) return;
+  const uint8_t bit = report_policy::ackBit(resp_to_cmd, cluster, endpoint == EP_CO2);
+  if (bit == 1) g_co2ReportAckSeen = true;
+  if (bit) g_reportAcks.fetch_or(bit);
 }
 
 // ---------- E-paper ----------
@@ -586,17 +749,9 @@ static uint8_t epdStatusColor(uint16_t ppm) {
   return EPD_COLOR_WHITE;
 }
 
-static uint8_t airQualityBand(uint16_t ppm) {
-  if (ppm < green_ppm) return 0;
-  if (ppm < yellow_ppm) return 1;
-  if (ppm < orange_ppm) return 2;
-  if (ppm < red_ppm) return 3;
-  return 4;
-}
-
-static uint8_t epdPpmTextColor(uint16_t ppm) {
-  if (ppm >= orange_ppm) return EPD_COLOR_RED;
-  if (ppm >= green_ppm) return EPD_COLOR_YELLOW;
+static uint8_t epdCo2Color(uint16_t ppm) {
+  if (ppm >= 1500) return EPD_COLOR_RED;
+  if (ppm >= 1000) return EPD_COLOR_YELLOW;
   return EPD_COLOR_BLACK;
 }
 
@@ -609,26 +764,16 @@ static uint8_t epdLinkTextColor(int16_t lqi, const char *label) {
 }
 
 static void drawTemperatureIcon(int16_t x, int16_t y) {
-  epdCanvas.fillRoundRect(x + 8, y, 5, 13, 2, EPD_COLOR_YELLOW);
-  epdCanvas.fillCircle(x + 10, y + 15, 4, EPD_COLOR_YELLOW);
-  epdCanvas.drawRoundRect(x + 7, y, 7, 14, 3, EPD_COLOR_BLACK);
-  epdCanvas.drawCircle(x + 10, y + 15, 4, EPD_COLOR_BLACK);
-  epdCanvas.drawFastVLine(x + 10, y + 4, 11, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 14, y + 4, 3, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 14, y + 8, 2, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 14, y + 12, 3, EPD_COLOR_BLACK);
+  epdCanvas.drawRoundRect(x - 2, y, 5, 13, 2, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 13, 4, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 13, 3, EPD_COLOR_WHITE);
+  epdCanvas.fillCircle(x, y + 13, 2, EPD_COLOR_RED);
+  epdCanvas.drawFastVLine(x, y + 4, 9, EPD_COLOR_RED);
 }
 
 static void drawHumidityIcon(int16_t x, int16_t y) {
-  epdCanvas.fillTriangle(x + 10, y, x + 4, y + 11, x + 16, y + 11, EPD_COLOR_RED);
-  epdCanvas.fillCircle(x + 10, y + 12, 6, EPD_COLOR_RED);
-  epdCanvas.drawLine(x + 10, y, x + 4, y + 11, EPD_COLOR_BLACK);
-  epdCanvas.drawLine(x + 10, y, x + 16, y + 11, EPD_COLOR_BLACK);
-  epdCanvas.drawLine(x + 4, y + 11, x + 6, y + 17, EPD_COLOR_BLACK);
-  epdCanvas.drawLine(x + 16, y + 11, x + 14, y + 17, EPD_COLOR_BLACK);
-  epdCanvas.drawFastHLine(x + 7, y + 18, 7, EPD_COLOR_BLACK);
-  epdCanvas.drawPixel(x + 6, y + 17, EPD_COLOR_BLACK);
-  epdCanvas.drawPixel(x + 14, y + 17, EPD_COLOR_BLACK);
+  epdCanvas.fillTriangle(x, y, x - 5, y + 10, x + 5, y + 10, EPD_COLOR_BLACK);
+  epdCanvas.fillCircle(x, y + 10, 5, EPD_COLOR_BLACK);
 }
 
 static void printTextAt(int16_t x, int16_t y, uint8_t size, const char *text, uint16_t color, bool bold = true) {
@@ -638,6 +783,24 @@ static void printTextAt(int16_t x, int16_t y, uint8_t size, const char *text, ui
   epdCanvas.print(text);
   if (bold) {
     epdCanvas.setCursor(x + 1, y);
+    epdCanvas.print(text);
+  }
+}
+
+static void drawCo2Header(uint16_t ppm, uint8_t warning) {
+  if (warning) {
+    epdCanvas.fillRect(4, 1, 144, 46, EPD_COLOR_BLACK);
+    epdCanvas.fillRect(6, 3, 140, 42, warning == 2 ? EPD_COLOR_RED : EPD_COLOR_YELLOW);
+  }
+  char text[6];
+  snprintf(text, sizeof(text), "%u", ppm);
+  const int16_t columns = strlen(text) * 6 - 1;
+  const uint8_t scale = min(7, 132 / columns);
+  const int16_t x = (EPD_WIDTH - columns * scale - 1) / 2;
+  epdCanvas.setTextSize(scale, 6);
+  epdCanvas.setTextColor(warning == 2 ? EPD_COLOR_WHITE : EPD_COLOR_BLACK);
+  for (int dx = 0; dx <= 1; ++dx) {
+    epdCanvas.setCursor(x + dx, 3);
     epdCanvas.print(text);
   }
 }
@@ -747,31 +910,126 @@ static void formatZigbeeLabel(char *out, size_t len) {
   }
 }
 
+static void drawTimeAxis(uint32_t refreshTime) {
+  const auto anchor = clockSnapshot();
+  const bool synced = epaper_clock::usable(anchor, refreshTime, 3 * epaper_clock::day);
+  epdCanvas.drawFastHLine(4, 100, 144, EPD_COLOR_BLACK);
+  for (int i = 0; i < 3; ++i) {
+    const uint8_t ago = 8 - 4 * i;
+    char label[8];
+    if (synced) {
+      const unsigned minutes = epaper_clock::minuteOfDay(anchor, refreshTime, ago);
+      snprintf(label, sizeof(label), "%02u:%02u", minutes / 60, ago ? 0u : minutes % 60);
+    } else {
+      snprintf(label, sizeof(label), ago ? "-%uh" : "%uh", unsigned(ago));
+    }
+    const int width = strlen(label) * 6 - 1;
+    epdCanvas.drawFastVLine(i == 0 ? 4 : i == 1 ? 76 : 147, 101, 4, EPD_COLOR_BLACK);
+    printTextAt(i == 0 ? 4 : i == 1 ? (152 - width) / 2 : 148 - width,
+                107, 1, label, EPD_COLOR_BLACK, false);
+  }
+}
+
+static void drawEpaperHistory() {
+  constexpr uint8_t slots = epaper_history::kSlots;
+  uint16_t values[slots];
+  epaper_history::averages(g_rtcEpaperHistory, values);
+  uint16_t low = UINT16_MAX, high = 0;
+  for (uint16_t ppm : values) {
+    if (!ppm) continue;
+    low = min(low, ppm);
+    high = max(high, ppm);
+  }
+  if (!high) return;
+  char label[6];
+  snprintf(label, sizeof(label), "%u", low);
+  constexpr int minLabelY = 91;
+  const int minLabelRight = 5 + strlen(label) * 6;
+  printTextAt(5, minLabelY, 1, label, EPD_COLOR_BLACK, false);
+  snprintf(label, sizeof(label), "%u", high);
+  printTextAt(148 - strlen(label) * 6, 52, 1, label, EPD_COLOR_BLACK, false);
+  drawTimeAxis(static_cast<uint32_t>(time(nullptr)));
+
+  // Keep a single vertical scale, reserving room for the label only when needed.
+  constexpr int top = 64;
+  int bottom = 93;
+  for (uint8_t i = 0; i < slots && 8 + 9 * i <= minLabelRight + 5; ++i) {
+    if (values[i] && high != low &&
+        bottom - (values[i] - low) * (bottom - top) / (high - low) >= minLabelY - 5) {
+      bottom = minLabelY - 6;
+      break;
+    }
+  }
+  int16_t x[slots], y[slots];
+  for (uint8_t i = 0; i < slots; ++i) {
+    if (!values[i]) continue;
+    x[i] = 8 + 9 * i;
+    y[i] = high == low ? 79 : bottom - (values[i] - low) * (bottom - top) / (high - low);
+    if (i && values[i-1]) epdCanvas.drawLine(x[i-1], y[i-1], x[i], y[i], EPD_COLOR_BLACK);
+  }
+  for (uint8_t i = 0; i < slots; ++i) {
+    if (!values[i]) continue;
+    epdCanvas.fillCircle(x[i], y[i], 4, EPD_COLOR_BLACK);
+    epdCanvas.fillCircle(x[i], y[i], 3, epdCo2Color(values[i]));
+  }
+}
+
+static int16_t drawBottomReading(int16_t left, int16_t right, const char *digits, bool rightAligned) {
+  uint8_t size = 3;
+  int16_t width;
+  do {
+    width = strlen(digits) * 6 * size - size + 1;
+    if (width <= right - left + 1 || size == 1) break;
+    --size;
+  } while (true);
+  const int16_t x = rightAligned ? right - width + 1 : left;
+  const int16_t digitsY = 141 - 7 * size;
+  printTextAt(x, digitsY, size, digits, EPD_COLOR_BLACK, true);
+  printTextAt(x, digitsY + 1, size, digits, EPD_COLOR_BLACK, true);
+  return x;
+}
+
+static void drawBatteryLine(uint8_t percent) {
+  if (percent > 100) return;
+  const int width = (144 * percent + 50) / 100;
+  const uint8_t color = percent < 15 ? EPD_COLOR_RED :
+                        percent < 30 ? EPD_COLOR_YELLOW : EPD_COLOR_BLACK;
+  if (width) epdCanvas.fillRect(4, 148, width, 2, color);
+  if (percent > 90) return;
+
+  // Three-bit rows for 0-9 and %. The stock font is too tall for the footer.
+  static constexpr uint8_t glyphs[][5] = {
+    {7,5,5,5,7}, {2,6,2,2,7}, {7,1,7,4,7}, {7,1,7,1,7}, {5,5,7,1,1},
+    {7,4,7,1,7}, {7,4,7,5,7}, {7,1,2,2,2}, {7,5,7,5,7}, {7,5,7,1,7},
+    {5,1,2,4,5}
+  };
+  int x = 6 + width;
+  for (int i = percent < 10 ? 1 : 0; i < 3; ++i, x += 4) {
+    const int glyph = i == 0 ? percent / 10 : i == 1 ? percent % 10 : 10;
+    for (int y = 0; y < 5; ++y) {
+      for (int col = 0; col < 3; ++col) {
+        if (glyphs[glyph][y] & (4 >> col)) epdCanvas.drawPixel(x + col, 145 + y, EPD_COLOR_BLACK);
+      }
+    }
+  }
+}
+
 static void renderEpaperFrame(uint16_t co2ppm, float tempC, float rh, const char *zigbeeLabel, int16_t lqi, int8_t rssi, uint32_t frameSeq) {
   char buf[24];
-  const uint8_t ppmTextColor = epdPpmTextColor(co2ppm);
-
   epdCanvas.clear(EPD_COLOR_WHITE);
   epdCanvas.drawRect(0, 0, EPD_WIDTH, EPD_HEIGHT, EPD_COLOR_BLACK);
   epdCanvas.setTextWrap(false);
+  drawCo2Header(co2ppm, epaper_history::warning(g_rtcEpaperHistory));
+  drawEpaperHistory();
 
-  snprintf(buf, sizeof(buf), "%u", co2ppm);
-  const uint8_t co2Size = (co2ppm > 9999) ? 4 : 6;
-  const int16_t co2Width = strlen(buf) * 6 * co2Size;
-  printTextAt((EPD_WIDTH - co2Width) / 2, 6, co2Size, buf, ppmTextColor);
-  printRightAligned(EPD_WIDTH - 8, 56, 2, "ppm", ppmTextColor);
-  epdCanvas.drawFastHLine(8, 75, EPD_WIDTH - 16, EPD_COLOR_BLACK);
+  snprintf(buf, sizeof(buf), "%ld", lroundf(tempC));
+  drawBottomReading(23, 77, buf, false);
+  drawTemperatureIcon(13, 122);
 
-  snprintf(buf, sizeof(buf), "%.1f C", tempC);
-  drawTemperatureIcon(5, 83);
-  printRightAligned(EPD_WIDTH - 6, 82, strlen(buf) <= 6 ? 3 : 2, buf, EPD_COLOR_BLACK);
-
-  snprintf(buf, sizeof(buf), "%.0f %%", rh);
-  drawHumidityIcon(5, 113);
-  printRightAligned(EPD_WIDTH - 6, 112, 3, buf, EPD_COLOR_BLACK);
-
-  snprintf(buf, sizeof(buf), "%lu", (unsigned long)frameSeq);
-  printRightAligned(EPD_WIDTH - 6, 141, 1, buf, EPD_COLOR_BLACK, false);
+  snprintf(buf, sizeof(buf), "%.0f", rh);
+  const int16_t humidityX = drawBottomReading(92, 145, buf, true);
+  drawHumidityIcon(humidityX - 11, 123);
+  drawBatteryLine(displayBatteryPercent);
 }
 
 static bool epaperBusyOrPending() {
@@ -853,7 +1111,7 @@ static void runEpaperRefresh(uint16_t co2ppm, float tempC, float rh, bool force,
   Serial.flush();
 
   const uint32_t renderStart = millis();
-  const uint32_t frameSeq = g_rtcEpaper.hasFrame ? (g_rtcEpaperFrameSeq + 1) % 1000 : 0;
+  const uint32_t frameSeq = g_rtcEpaper.hasFrame ? g_rtcEpaperFrameSeq % 999 + 1 : 1;
   renderEpaperFrame(co2ppm, tempC, rh, zigbeeLabel, lqi, rssi, frameSeq);
   Serial.printf("[EPD] render frame done, frame=%lu, elapsed=%lu ms\n",
                 (unsigned long)frameSeq,
@@ -865,7 +1123,7 @@ static void runEpaperRefresh(uint16_t co2ppm, float tempC, float rh, bool force,
     Serial.printf("[EPD] hardware attempt %u/2\n", attempt);
     Serial.flush();
     EPD_ioInit();
-    if (EPD_init() && EPD_displayNative(epdFrame)) {
+    if (EPD_init() && EPD_displayNative(epdFrame, g_pairedCycle && !g_zigbeeStarted && !startupWindowOpen())) {
       epdOk = true;
       break;
     }
@@ -928,9 +1186,9 @@ static void epaperTask(void *parameter) {
 }
 
 static void refreshEpaperIfNeeded(uint16_t co2ppm, float tempC, float rh, const char *zigbeeLabel) {
-  const uint8_t zone = airQualityBand(co2ppm);
+  const uint8_t zone = epaper_history::warning(g_rtcEpaperHistory);
   const uint32_t awakeMs = millis() - g_epaperPolicyBaseMs;
-  if (!epaper_policy::shouldRefresh(g_rtcEpaper, zone, awakeMs)) {
+  if (!epaper_policy::shouldRefresh(g_rtcEpaper, zone, co2ppm, awakeMs)) {
     Serial.printf("[EPD] skip: RTC frame retained, cycles=%u/6, zone=%u, displayed=%u, current=%u ppm\n",
                   g_rtcEpaper.cyclesSinceEpd, zone, g_rtcEpaper.lastDisplayedCo2, co2ppm);
     return;
@@ -944,7 +1202,7 @@ static void updateEpaper(uint16_t co2ppm, float tempC, float rh, bool force = fa
   const uint32_t now = millis();
   const uint32_t age = lastEpaper ? now - lastEpaper : 0;
   const uint32_t refreshIntervalMs = epaperRefreshIntervalMs();
-  const uint8_t currentBand = airQualityBand(co2ppm);
+  const uint8_t currentBand = epaper_history::warning(g_rtcEpaperHistory);
   const bool firstDraw = !hasEpaperMeasurement;
   const bool changeReady = !lastEpaper || (age >= refreshIntervalMs);
   const bool periodicReady = lastEpaper && (age >= refreshIntervalMs);
@@ -955,7 +1213,7 @@ static void updateEpaper(uint16_t co2ppm, float tempC, float rh, bool force = fa
                             || fabsf(rh - lastEpaperRh) >= EPAPER_RH_DELTA;
 
   const bool shouldRefresh = force || epaper_policy::shouldRefresh(
-      g_rtcEpaper, currentBand, now - g_epaperPolicyBaseMs);
+      g_rtcEpaper, currentBand, co2ppm, now - g_epaperPolicyBaseMs);
 
   if (!shouldRefresh) {
     if (!lastEpaperSkipLog || now - lastEpaperSkipLog >= EPAPER_SKIP_LOG_MS) {
@@ -1128,6 +1386,42 @@ static void updateZigbeeLinkStats(uint32_t now, bool force = false) {
   Serial.flush();
 }
 
+static esp_err_t sendBatteryFrame(uint8_t endpoint, uint16_t cluster, uint8_t *frame, size_t length) {
+  frame[1] = static_cast<uint8_t>(esp_random());
+  esp_zb_apsde_data_req_t req = {};
+  req.dst_addr_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+  req.dst_addr.addr_short = 0;
+  req.dst_endpoint = 1;
+  req.src_endpoint = endpoint;
+  req.profile_id = ESP_ZB_AF_HA_PROFILE_ID;
+  req.cluster_id = cluster;
+  req.tx_options = ESP_ZB_APSDE_TX_OPT_ACK_TX;
+  req.radius = 30;
+  req.asdu = frame;
+  req.asdu_length = length;
+  esp_zb_lock_acquire(portMAX_DELAY);
+  const esp_err_t result = esp_zb_aps_data_request(&req);
+  esp_zb_lock_release();
+  return result;
+}
+
+static void reportBatteryToCoordinator() {
+  // Direct reports avoid consuming additional reporting slots.
+  static uint8_t frame[] = {0x18, 0, 0x0a, 0x20, 0, 0x20, 0xff, 0x21, 0, 0x20, 0xff};
+  frame[6] = batteryDecivolts;
+  frame[10] = displayBatteryPercent <= 100 ? displayBatteryPercent * 2 : 0xff;
+  const esp_err_t result = sendBatteryFrame(EP_TEMP_HUM, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, frame, sizeof(frame));
+  Serial.printf("[BAT] Voltage + percentage report: %s (dV=%u, half_pct=%u)\n",
+                result == ESP_OK ? "queued" : esp_err_to_name(result), frame[6], frame[10]);
+  if (voltageEnabled && isfinite(batteryVolts)) {
+    // Analog Input PresentValue (0x0055), ZCL single precision, little endian.
+    static uint8_t ai[10] = {0x18, 0, 0x0a, 0x55, 0, 0x39};
+    memcpy(ai + 6, &batteryVolts, sizeof(batteryVolts));
+    const auto status = sendBatteryFrame(EP_BATTERY_VOLTAGE, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_INPUT, ai, sizeof(ai));
+    Serial.printf("[BAT] Analog Input %.2f V: %s\n", batteryVolts, esp_err_to_name(status));
+  }
+}
+
 static void configureZigbeeReporting() {
   if (g_zigbeeReportingConfigured) return;
 
@@ -1190,6 +1484,7 @@ static void updateZigbeeReady() {
     return;
   }
 
+  zbTempHum.requestClock();
   if (millis() - g_connectedAt < ZIGBEE_READY_DELAY_MS) return;
 
   g_zclReady = true;
@@ -1200,6 +1495,7 @@ static void updateZigbeeReady() {
   zbLedDim.setLight(g_ledEnabled, g_ledZigbeeLevel);
   zbLedDim.restoreLight();
   syncDisplayRefreshAnalogOutput("zcl-ready", true);
+  if (batteryEnabled) reportBatteryToCoordinator();
 
   Serial.println("Zigbee ZCL ready.");
 }
@@ -1258,14 +1554,18 @@ static void addZigbeeEndpointChecked(const char *label, ZigbeeEP *endpoint) {
 
 // ---------- SCD4x ----------
 static bool initScd4x() {
-  Wire.begin(I2C_SDA, I2C_SCL);
+  if (!Wire.begin(I2C_SDA, I2C_SCL)) return false;
   scd4x.begin(Wire, SCD4X_I2C_ADDR);
+  return true;
+}
 
+static bool prepareSingleShot() {
   uint16_t err = 0;
   char errMsg[64];
 
+  (void)scd4x.wakeUp();
+  // The driver already waits 500 ms after a successful stop.
   (void)scd4x.stopPeriodicMeasurement();
-  delay(50);
 
   err = scd4x.setAutomaticSelfCalibrationEnabled(false);
   if (err) {
@@ -1302,25 +1602,43 @@ static bool readScd4x(uint16_t &co2ppm, float &tempC, float &rh) {
   return true;
 }
 
+static int16_t takeSingleShot(uint16_t &co2ppm, float &tempC, float &rh) {
+  // Sensirion measureSingleShot() includes a blocking delay(5000).
+  uint8_t bytes[2];
+  auto frame = SensirionI2CTxFrame::createWithUInt16Command(0x219d, bytes, sizeof(bytes));
+  int16_t err = SensirionI2CCommunication::sendFrame(SCD4X_I2C_ADDR, frame, Wire);
+  if (err) return err;
+  const uint32_t start = millis();
+  const bool slept = g_pairedCycle && !g_zigbeeStarted && !startupWindowOpen() && sleepUntilReady(5000);
+  const uint32_t elapsed = millis() - start;
+  if (elapsed < 5000) delay(5000 - elapsed);
+  Serial.printf("[SCD4x] light sleep=%u, elapsed=%lu ms\n", slept, (unsigned long)elapsed);
+  for (;;) {
+    bool ready = false;
+    err = scd4x.getDataReadyStatus(ready);
+    if (err) return err;
+    if (ready) return scd4x.readMeasurement(co2ppm, tempC, rh);
+    if (millis() - start >= 7000) {
+      Serial.println("[SCD4x] single-shot ready timeout");
+      return -1;
+    }
+    delay(100);
+  }
+}
+
 static bool readScd4xSingleShot(uint16_t &co2ppm, float &tempC, float &rh) {
   int16_t err = 0;
   char errMsg[64];
-
-  (void)scd4x.stopPeriodicMeasurement();
-  delay(500);
-
-  err = scd4x.wakeUp();
-  if (err) {
-    errorToString(err, errMsg, sizeof(errMsg));
-    Serial.printf("SCD4x wakeUp warning: %s\n", errMsg);
+  if (!prepareSingleShot()) {
+    (void)scd4x.powerDown();
+    return false;
   }
-  delay(20);
 
   // Discard the first reading after wake-up to let the sensor stabilize.
   uint16_t discardedCO2 = 0;
   float discardedTemp = NAN;
   float discardedRh = NAN;
-  err = scd4x.measureAndReadSingleShot(discardedCO2, discardedTemp, discardedRh);
+  err = takeSingleShot(discardedCO2, discardedTemp, discardedRh);
   if (err) {
     errorToString(err, errMsg, sizeof(errMsg));
     Serial.printf("SCD4x stabilization measurement failed: %s\n", errMsg);
@@ -1329,12 +1647,23 @@ static bool readScd4xSingleShot(uint16_t &co2ppm, float &tempC, float &rh) {
   }
   Serial.printf("SCD4x stabilization reading discarded: CO2=%u ppm\n", discardedCO2);
 
-  err = scd4x.measureAndReadSingleShot(co2ppm, tempC, rh);
-  if (err) {
-    errorToString(err, errMsg, sizeof(errMsg));
-    Serial.printf("SCD4x measureAndReadSingleShot failed: %s\n", errMsg);
-    (void)scd4x.powerDown();
-    return false;
+  // Average only this wake's CO2 samples. Keep the latest valid temperature/RH.
+  uint32_t sum = 0;
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < 2; ++i) {
+    uint16_t ppm = 0;
+    float t = NAN, humidity = NAN;
+    err = takeSingleShot(ppm, t, humidity);
+    if (err) {
+      Serial.printf("[SCD4x] sample %u failed: %d\n", i + 1, err);
+      break;
+    }
+    Serial.printf("[SCD4x] sample %u: %u ppm\n", i + 1, ppm);
+    if (!ppm || !isfinite(t) || !isfinite(humidity)) continue;
+    sum += ppm;
+    ++count;
+    tempC = t;
+    rh = humidity;
   }
 
   err = scd4x.powerDown();
@@ -1343,7 +1672,11 @@ static bool readScd4xSingleShot(uint16_t &co2ppm, float &tempC, float &rh) {
     Serial.printf("SCD4x powerDown warning: %s\n", errMsg);
   }
 
-  if (co2ppm == 0 || !isfinite(tempC) || !isfinite(rh)) return false;
+  if (!count) return false;
+  co2ppm = (sum + count / 2) / count;
+  // RTC-backed seconds continue through deep sleep; no network clock needed.
+  epaper_history::append(g_rtcEpaperHistory, static_cast<uint32_t>(time(nullptr)), co2ppm);
+  Serial.printf("[SCD4x] CO2=%u ppm, valid=%u/2\n", co2ppm, count);
   return true;
 }
 
@@ -1353,8 +1686,14 @@ static void serviceEpaperRecovery(uint32_t now);
 static bool refreshOfflineMeasurementAndEpaper();
 static void markEpaperRecoveryNeeded();
 
-static void enterDeepSleep(uint32_t sleepMs) {
-  if (!g_deepSleepAllowed) {
+static void enterDeepSleep(uint32_t sleepMs, bool pairedTimeout) {
+  while (startupWindowOpen() && !g_factoryResetInProgress) {
+    handleButton();
+    delay(50);
+  }
+  if (g_factoryResetInProgress) return;
+  const bool timeoutAllowed = pairedTimeout && zhaReadyForDeepSleep();
+  if (!timeoutAllowed && !g_deepSleepAllowed) {
     Serial.println("[PWR] deep sleep blocked: no current Zigbee/HA CO2 ACK.");
     Serial.flush();
     waitAwakeUntilZigbeeRecovered();
@@ -1363,6 +1702,7 @@ static void enterDeepSleep(uint32_t sleepMs) {
 
   pixels.clear();
   pixels.show();
+  zbTempHum.logClockResult();
   Serial.printf("[PWR] deep sleep for %lu ms\n", (unsigned long)sleepMs);
   Serial.flush();
   delay(50);
@@ -1377,8 +1717,10 @@ static void waitForZigbeeBegin() {
   Serial.println("Starting Zigbee...");
   Serial.flush();
 
+  g_zigbeeStartMs = millis();
   g_zigbeeStarted = Zigbee.begin();
   if (g_zigbeeStarted) return;
+  if (g_pairedCycle) return;
 
   Serial.println("Zigbee begin timeout; restarting, no second begin().");
   Serial.flush();
@@ -1412,6 +1754,7 @@ static bool sendDeepSleepReportAndWaitAck(uint32_t timeoutMs) {
   uint8_t attempts = 0;
 
   g_co2ReportAckSeen = false;
+  g_reportAcks.store(0);
 
   while (millis() - start < timeoutMs) {
     const uint32_t now = millis();
@@ -1419,9 +1762,7 @@ static bool sendDeepSleepReportAndWaitAck(uint32_t timeoutMs) {
     updateZigbeeLinkStats(now);
     updateLedIndicator();
 
-    if (zigbeeUsable() &&
-        attempts < DEEP_SLEEP_REPORT_ATTEMPTS &&
-        (!lastAttempt || now - lastAttempt >= DEEP_SLEEP_REPORT_RETRY_MS)) {
+    if (zigbeeUsable() && report_policy::due(attempts, now - lastAttempt)) {
       attempts++;
       lastAttempt = now;
       publishZigbeeValues(g_lastCO2, g_lastTempC, g_lastRh);
@@ -1433,7 +1774,7 @@ static bool sendDeepSleepReportAndWaitAck(uint32_t timeoutMs) {
       Serial.flush();
     }
 
-    if (g_co2ReportAckSeen) {
+    if (g_pairedCycle ? g_reportAcks.load() == report_policy::all : g_co2ReportAckSeen.load()) {
       if (!g_haAdded) {
         g_haAdded = true;
         g_haInterviewOk = false;
@@ -1441,7 +1782,7 @@ static bool sendDeepSleepReportAndWaitAck(uint32_t timeoutMs) {
         saveHaInterviewOkState(false);
       }
       g_deepSleepAllowed = true;
-      Serial.println("[ZB] CO2 report ACK seen.");
+      Serial.printf("[ZB] report ACK mask=0x%02x\n", g_reportAcks.load());
       Serial.flush();
       return true;
     }
@@ -1449,7 +1790,7 @@ static bool sendDeepSleepReportAndWaitAck(uint32_t timeoutMs) {
     delay(100);
   }
 
-  Serial.printf("[ZB] CO2 report ACK not seen, attempts=%u\n", attempts);
+  Serial.printf("[ZB] incomplete ACK mask=0x%02x, attempts=%u\n", g_reportAcks.load(), attempts);
   Serial.flush();
   return false;
 }
@@ -1635,7 +1976,7 @@ static void serviceEpaperRecovery(uint32_t now) {
   char zbLabel[12];
   formatZigbeeLabel(zbLabel, sizeof(zbLabel));
   runEpaperRefresh(g_lastCO2, g_lastTempC, g_lastRh, true, !hasEpaperMeasurement, true,
-                   lastEpaperBand, airQualityBand(g_lastCO2), g_zigbeeLqi, g_zigbeeRssi, zbLabel);
+                   lastEpaperBand, epaper_history::warning(g_rtcEpaperHistory), g_zigbeeLqi, g_zigbeeRssi, zbLabel);
   g_lastEpaperRecoveryAttempt = millis();
   if (g_lastEpaperRefreshOk) {
     g_epaperRecoveryNeeded = false;
@@ -1708,6 +2049,15 @@ static void runDeepSleepCycle() {
     Serial.flush();
   }
 
+  if (g_pairedCycle) {
+    const uint32_t elapsed = millis() - g_zigbeeStartMs;
+    const bool ready = elapsed < PAIRED_CONNECT_MS && waitForZigbeeReady(PAIRED_CONNECT_MS - elapsed);
+    if (!ready) Serial.println("[ZB] paired connection timeout; retry next wake");
+    const bool delivered = ready && sendDeepSleepReportAndWaitAck(DEEP_SLEEP_REPORT_ACK_MS);
+    enterDeepSleep(DEEP_SLEEP_INTERVAL_MS, !delivered);
+    return;
+  }
+
   if (!waitForZigbeeReady(DEEP_SLEEP_ZIGBEE_READY_MS)) {
     waitAwakeUntilZigbeeRecovered();
   }
@@ -1721,12 +2071,9 @@ static void runDeepSleepCycle() {
     waitAwakeUntilZhaReadyForDeepSleep();
   }
 
-  Serial.printf("[ZB] deep-sleep cycle CO2 report window %lu ms\n", (unsigned long)DEEP_SLEEP_REPORT_ACK_MS);
-  if (!sendDeepSleepReportAndWaitAck(DEEP_SLEEP_REPORT_ACK_MS)) {
-    waitAwakeUntilDeepSleepReportAck();
-  }
-
-  enterDeepSleep(DEEP_SLEEP_INTERVAL_MS);
+  g_pairedCycle = zhaReadyForDeepSleep();
+  const bool delivered = sendDeepSleepReportAndWaitAck(DEEP_SLEEP_REPORT_ACK_MS);
+  enterDeepSleep(DEEP_SLEEP_INTERVAL_MS, !delivered);
 }
 
 // ---------- Button ----------
@@ -1829,17 +2176,60 @@ static void buttonTask(void *parameter) {
   }
 }
 
+// Approximate resting voltage curve for a single 4.2 V Li-ion cell.
+static uint8_t batteryPercent(uint32_t mv) {
+  static constexpr uint16_t curve[] = {3200, 3500, 3640, 3700, 3750, 3800, 3860, 3920, 3990, 4090, 4200};
+  if (mv <= curve[0]) return 0;
+  for (unsigned i = 1; i < sizeof(curve) / sizeof(curve[0]); ++i) {
+    if (mv > curve[i]) continue;
+    const unsigned span = curve[i] - curve[i - 1];
+    return (i - 1) * 10 + 5 * ((2 * (mv - curve[i - 1]) + span / 2) / span);
+  }
+  return 100;
+}
+
+static void initBattery() {
+  pinMode(BATTERY_PIN, INPUT);
+  analogRead(BATTERY_PIN);
+  analogSetPinAttenuation(BATTERY_PIN, ADC_11db);
+  // The permanently connected 1M + 1M divider and 100 nF settle in ~250 ms.
+  const uint32_t uptime = millis();
+  if (esp_reset_reason() != ESP_RST_DEEPSLEEP && uptime < 300) {
+    delay(300 - uptime);
+  }
+  constexpr unsigned samples = 16;
+  uint32_t sum = 0;
+  for (unsigned i = 0; i < samples; ++i) {
+    sum += analogReadMilliVolts(BATTERY_PIN);
+    delay(2);
+  }
+  const uint32_t adcMv = (sum + samples / 2) / samples;
+  const uint32_t mv = adcMv * 2;
+  const bool valid = mv >= 2500 && mv <= 4300;
+  const uint8_t percent = valid ? batteryPercent(mv) : 0xff;
+  Serial.printf("[BAT] GPIO1=%lu mV, battery=%lu mV, ", (unsigned long)adcMv, (unsigned long)mv);
+  if (valid) Serial.printf("estimated=%u%%\n", percent);
+  else Serial.println("unknown; check divider");
+  displayBatteryPercent = percent;
+  batteryDecivolts = valid ? (mv + 50) / 100 : 0xff;
+  batteryVolts = valid ? roundf(mv / 10.0f) / 100.0f : NAN;
+  batteryEnabled = zbTempHum.enableBattery(percent, batteryDecivolts);
+  if (!batteryEnabled) Serial.println("[BAT] Power Configuration setup failed");
+}
+
 // ---------- Arduino ----------
 void setup() {
   Serial.begin(115200);
   const uint32_t serialStart = millis();
-  while (!Serial && millis() - serialStart < 2000) {
-    delay(10);
+  if (esp_reset_reason() != ESP_RST_DEEPSLEEP) {
+    while (!Serial && millis() - serialStart < 2000) delay(10);
+    delay(200);
   }
-  delay(200);
 
   Serial.println();
   Serial.println("Boot: ESP32-H2 SCD4x Zigbee + GDEY0154F51");
+  initBattery();
+  if (startupWindowOpen()) Serial.println("[PWR] USB window: sleep disabled for first 60 s");
   restoreEpaperState();
   loadDisplayRefreshInterval();
   display_refresh_interval_minutes = 10;
@@ -1870,6 +2260,7 @@ void setup() {
 
   pinMode(button, INPUT_PULLUP);
 
+  g_pairedCycle = zhaReadyForDeepSleep();
   pixels.begin();
   pixels.setBrightness((uint8_t)((uint16_t)g_ledLevel100 * 255 / 100));
   pixels.clear();
@@ -1921,6 +2312,7 @@ void setup() {
   zbTempHum.setMinMaxValue(-10, 60);
   zbTempHum.setTolerance(0.2f);
   zbTempHum.addHumiditySensor(0, 100, 1.0f);
+  if (!zbTempHum.enableClock()) Serial.println("[Time] Relative scale only");
 
   Zigbee.onGlobalDefaultResponse(onZigbeeDefaultResponse);
 
@@ -1948,8 +2340,11 @@ void setup() {
   addZigbeeEndpointChecked("Display refresh AnalogOutput", &zbDisplayRefresh);
   addZigbeeEndpointChecked("Temperature/Humidity", &zbTempHum);
   addZigbeeEndpointChecked("CO2 measurement", &zbCO2);
+  zbVoltage.setManufacturerAndModel("SAVA_Lab", "ESP32H2_SCD4x_LED");
+  voltageEnabled = zbVoltage.configure(batteryVolts) && Zigbee.addEndpoint(&zbVoltage);
+  Serial.printf("[BAT] Voltage endpoint 15: %s\n", voltageEnabled ? "ok" : "FAIL");
 
-  Zigbee.setTimeout(DEEP_SLEEP_ZIGBEE_READY_MS);
+  Zigbee.setTimeout(g_pairedCycle ? PAIRED_CONNECT_MS : DEEP_SLEEP_ZIGBEE_READY_MS);
   Zigbee.setRxOnWhenIdle(true);
   Serial.println("[ZB] RX-on-idle enabled for pairing/interview.");
   waitForZigbeeBegin();
@@ -1980,7 +2375,7 @@ void loop() {
   updateZigbeeLinkStats(now);
   serviceEpaperRecovery(now);
 
-  if (!g_deepCycleStarted && now - g_setupDoneAt >= 30000) {
+  if (!g_deepCycleStarted && (g_pairedCycle || now - g_setupDoneAt >= 30000)) {
     g_deepCycleStarted = true;
     runDeepSleepCycle();
   }

@@ -14,8 +14,8 @@ static constexpr uint16_t EPD_FRAME_BYTES = EPD_WIDTH * EPD_HEIGHT / 4;
 
 bool EPD_init(void);
 void EPD_sleep(void);
-bool EPD_refresh(void);
+bool EPD_refresh(bool lightSleep = false);
 bool EPD_waitReady(const char *phase, uint32_t timeoutMs = 60000);
-bool EPD_displayNative(const uint8_t *frame);
+bool EPD_displayNative(const uint8_t *frame, bool lightSleep = false);
 
 #endif
